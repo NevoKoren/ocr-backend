@@ -59,7 +59,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 import pytesseract
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from PIL import Image, ImageOps
@@ -703,8 +703,48 @@ def read_time_column(source: np.ndarray, band: tuple[int, int], rows_top: int,
     return sorted(by_row.values())
 
 
+def align_column(anchor_ys: list[float], values: list[tuple[float, str, float]],
+                 row_height: float) -> dict[int, tuple[float, str, float]]:
+    """
+    Match a column's values onto the anchor rows (the phone numbers).
+
+    Absolute vertical position alone is not reliable across a photo. Measured on
+    a real sheet: the time column sat a consistent 28px above the phone column
+    while rows were only 43px apart, so nearest-match latched onto the row below
+    and every time came out shifted by one. The cause is keystone — the screen
+    photographed at a slight angle — which rotating the image cannot fix.
+
+    Two defences. If the column has exactly one value per anchor row and covers
+    the same vertical span, pair them by order and ignore position entirely.
+    Otherwise measure the systematic offset and subtract it before matching, so
+    a merged or partly-read column still lands on the right rows.
+    """
+    if not values or not anchor_ys:
+        return {}, 0.0
+
+    value_span = values[-1][0] - values[0][0]
+    anchor_span = anchor_ys[-1] - anchor_ys[0]
+    if len(values) == len(anchor_ys) and abs(value_span - anchor_span) <= row_height:
+        return {i: values[i] for i in range(len(values))}, 0.0
+
+    drift = float(np.median([
+        v[0] - min(anchor_ys, key=lambda a: abs(a - v[0])) for v in values
+    ]))
+
+    matched: dict[int, tuple[float, str, float]] = {}
+    for index, anchor in enumerate(anchor_ys):
+        best, best_gap = None, row_height * 0.7
+        for value in values:
+            gap = abs((value[0] - drift) - anchor)
+            if gap < best_gap:
+                best, best_gap = value, gap
+        if best:
+            matched[index] = best
+    return matched, drift
+
+
 def value_for_row(y: float, values: list[tuple[float, str, float]],
-                  row_height: float) -> str:
+                  row_height: float, row_count: int = 0) -> str:
     """
     Match a row to a value that may be printed once for a merged block.
 
@@ -721,8 +761,309 @@ def value_for_row(y: float, values: list[tuple[float, str, float]],
         return nearest[1]
     if len(values) <= 2:
         return nearest[1]                      # one merged cell for the sheet
+    # If the column carries a value for most rows it is a per-row column, not a
+    # merged block. A row whose own value failed to read should come back empty
+    # rather than silently inheriting the neighbouring row's date.
+    if row_count and len(values) >= row_count * 0.6:
+        return ""
     above = [t for t in values if t[0] <= y + row_height * 0.5]
     return (above[-1] if above else nearest)[1]
+
+
+# --------------------------------------------------------------------------
+# Manual column selection
+# --------------------------------------------------------------------------
+
+REGION_FIELDS = ("phone", "name", "date", "time")
+
+# how much to grow each hand-drawn rectangle before cropping
+REGION_PADDING = 0.14
+
+
+def parse_regions(raw: str | None) -> dict[str, dict] | None:
+    """
+    Regions arrive as fractions of the image, not pixels:
+
+        {"phone": {"cx":0.5,"cy":0.4,"w":0.12,"h":0.6,"angle":-1.5}, ...}
+
+    Fractions because the browser shows the photo scaled down, and a selection
+    made on a 380px-wide phone screen has to mean the same thing on the 2000px
+    original. A field the user skipped is simply absent.
+    """
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        log.warning("could not parse regions")
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    clean: dict[str, dict] = {}
+    for field in REGION_FIELDS:
+        rect = data.get(field)
+        if not isinstance(rect, dict):
+            continue
+        try:
+            cx, cy = float(rect["cx"]), float(rect["cy"])
+            w, h = float(rect["w"]), float(rect["h"])
+            angle = float(rect.get("angle", 0.0))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (0 <= cx <= 1 and 0 <= cy <= 1) or w <= 0.004 or h <= 0.004:
+            continue
+        clean[field] = {"cx": cx, "cy": cy, "w": w, "h": h, "angle": angle}
+    return clean or None
+
+
+def crop_region(rotated: np.ndarray, matrix: np.ndarray, rect: dict,
+                shape: tuple[int, int]) -> tuple[np.ndarray, int, int]:
+    """Take one axis-aligned crop out of the already-rotated image, and report
+    where it sits so word positions can be mapped back."""
+    height, width = shape
+    point = matrix @ np.array([rect["cx"] * width, rect["cy"] * height, 1.0])
+    # A hand-drawn box tends to sit a few pixels inside the real column, and a
+    # clipped leading digit fails silently - 12:30 reads as 02:30. Growing the
+    # crop slightly costs nothing and recovers those edges.
+    pad = 1.0 + REGION_PADDING
+    half_w, half_h = rect["w"] * width * pad / 2, rect["h"] * height * pad / 2
+    x0 = max(0, int(point[0] - half_w))
+    x1 = min(width, int(point[0] + half_w))
+    y0 = max(0, int(point[1] - half_h))
+    y1 = min(height, int(point[1] + half_h))
+    if x1 - x0 < 4 or y1 - y0 < 4:
+        return np.zeros((0, 0), np.uint8), 0, 0
+    return rotated[y0:y1, x0:x1], x0, y0
+
+
+def read_region(crop: np.ndarray, offset_y: int, lang: str, psm: int,
+                whitelist: str | None, denoise: bool,
+                clean_rules: bool = False) -> list[Word]:
+    """
+    Read one hand-marked column.
+
+    The scale is chosen from the text itself: read once as-is, measure the
+    letter height, and only enlarge if it falls short of what Tesseract wants.
+    Enlarging text that is already big enough measurably hurts.
+    """
+    if crop.size == 0:
+        return []
+    working = cv2.medianBlur(crop, 5) if denoise else crop
+    if clean_rules:
+        working = remove_rules(working)
+
+    try:
+        words = read_words(working, psm=psm, lang=lang, whitelist=whitelist)
+    except pytesseract.TesseractError as exc:
+        log.error("region read failed: %s", exc)
+        return []
+
+    if words:
+        letter_px = float(np.median([w.height for w in words]))
+        if letter_px < TARGET_DIGIT_PX * 0.8:
+            scale = float(np.clip(TARGET_DIGIT_PX / max(6.0, letter_px), 1.0, 3.0))
+            enlarged, applied = enlarge(working, scale)
+            try:
+                bigger = read_words(enlarged, psm=psm, lang=lang, whitelist=whitelist)
+            except pytesseract.TesseractError:
+                bigger = []
+            if len(bigger) > len(words):
+                for w in bigger:
+                    w.y = w.y / applied
+                    w.x = int(w.x / applied)
+                    w.width = int(w.width / applied)
+                    w.height = int(w.height / applied)
+                words = bigger
+
+    for w in words:
+        w.y += offset_y
+    return words
+
+
+def rows_from_region(words: list[Word], row_height: float,
+                     parser=None) -> list[tuple[float, str, float]]:
+    """Group a column's words into rows and turn each row into one value."""
+    out: list[tuple[float, str, float]] = []
+    for row in group_rows(words, tolerance=row_height * 0.45):
+        if parser:
+            value = None
+            for w in row:                       # a value may be one token
+                value = parser(w.text)
+                if value:
+                    out.append((row[0].y, value, w.conf))
+                    break
+            if not value:                       # or split across two
+                joined = "".join(w.text for w in sorted(row, key=lambda w: w.x))
+                value = parser(joined)
+                if value:
+                    out.append((row[0].y, value,
+                                float(np.mean([w.conf for w in row]))))
+        else:
+            got = clean_name(row)
+            if got:
+                out.append((row[0].y, got[0], got[1]))
+    return out
+
+
+def extract_with_regions(source: np.ndarray, regions: dict[str, dict],
+                         report=None) -> tuple[list[Contact], dict]:
+    """
+    Extract using columns the user marked by hand.
+
+    This skips every piece of automatic layout work — the whole-page read, the
+    column-corridor detection, the heading search, and the assumption that the
+    time column sits to the right of the name. That assumption is why a sheet
+    with time on the left or in the middle confused the automatic path; here
+    there is nothing to assume, because the user pointed at it.
+
+    It is also much faster: the expensive part of a normal scan is reading the
+    entire photo at full resolution to find out where things are.
+    """
+    def step(percent: int, stage: str) -> None:
+        if report:
+            try:
+                report(percent, stage)
+            except Exception:
+                log.debug("progress report failed", exc_info=True)
+
+    started = time.monotonic()
+    height, width = source.shape
+    info: dict = {"width": width, "height": height, "mode": "manual",
+                  "regions": sorted(regions)}
+
+    # One rotation for the whole image, so every column ends up in the same
+    # coordinate space and rows still line up across them.
+    angles = [r["angle"] for r in regions.values()]
+    angle = float(np.median(angles)) if angles else 0.0
+    info["angle"] = round(angle, 2)
+    if abs(angle) > 0.2:
+        matrix = cv2.getRotationMatrix2D((width / 2, height / 2), -angle, 1.0)
+        rotated = cv2.warpAffine(source, matrix, (width, height),
+                                 flags=cv2.INTER_CUBIC,
+                                 borderMode=cv2.BORDER_REPLICATE)
+    else:
+        matrix = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+        rotated = source
+
+    step(12, "קורא מספרי טלפון")
+    crop, _, offset = crop_region(rotated, matrix, regions["phone"], (height, width))
+    phone_words = read_region(crop, offset, "eng", 11, DIGITS_ONLY, False)
+    phones = rows_from_region(phone_words, 20.0, normalize_phone)
+
+    if len(phones) < 2:
+        # same moire fallback as the automatic path
+        phone_words = read_region(crop, offset, "eng", 11, DIGITS_ONLY, True)
+        phones = rows_from_region(phone_words, 20.0, normalize_phone)
+        if phones:
+            info["denoised"] = True
+
+    if not phones:
+        info["reason"] = "no phone numbers in the marked column"
+        return [], info
+
+    denoise = bool(info.get("denoised"))
+    ys = sorted(y for y, _, _ in phones)
+    row_height = float(np.median(np.diff(ys))) if len(ys) > 2 else 30.0
+    row_height = max(row_height, 12.0)
+    info.update({"row_height": round(row_height, 1), "phones_found": len(phones)})
+
+    # re-group now that the true row pitch is known
+    phones = rows_from_region(phone_words, row_height, normalize_phone)
+
+    def read_field(field: str, lang: str, psm: int, whitelist: str | None,
+                   parser=None, clean_rules: bool = False):
+        """
+        Read one marked column, deciding on denoising per column rather than
+        for the sheet as a whole.
+
+        Measured on a real photo: the phone column read cleanly untouched, so a
+        sheet-wide flag left denoising off — but the time column on that same
+        photo went from 3 unusable fragments to 5 readable values once the
+        median filter was applied to it. Interference does not affect every
+        column equally, so each one is judged on its own yield.
+        """
+        crop, _, offset = crop_region(rotated, matrix, regions[field], (height, width))
+        best: list[tuple[float, str, float]] = []
+        for use_denoise in (denoise, not denoise):
+            words = read_region(crop, offset, lang, psm, whitelist, use_denoise,
+                                clean_rules=clean_rules)
+            if parser is None:
+                words = [w for w in words if LETTERS.search(w.text)]
+            found = rows_from_region(words, row_height, parser)
+            if len(found) > len(best):
+                best = found
+            if len(best) >= len(phones):
+                break                      # every row accounted for
+        return best
+
+    names: list[tuple[float, str, float]] = []
+    if "name" in regions:
+        step(48, "קורא שמות בעברית")
+        names = read_field("name", NAME_LANG, 6, None, clean_rules=True)
+        info["names_found"] = len(names)
+
+    dates: list[tuple[float, str, float]] = []
+    if "date" in regions:
+        step(72, "קורא תאריכים")
+        dates = read_field("date", "eng", 11, "0123456789/.-", parse_iso_date)
+        info["dates_found"] = len(dates)
+
+    times: list[tuple[float, str, float]] = []
+    if "time" in regions:
+        step(86, "קורא שעות")
+        times = read_field("time", "eng", 11, "0123456789:.", parse_time)
+        info["times_found"] = len(times)
+
+    step(95, "מחבר שמות למספרים ולמועדים")
+    phones = sorted(phones)
+    anchor_ys = [y for y, _, _ in phones]
+
+    name_map, name_drift = align_column(anchor_ys, names, row_height)
+    time_map, time_drift = align_column(anchor_ys, times, row_height)
+    date_map, date_drift = align_column(anchor_ys, dates, row_height)
+    info["drift"] = {"name": round(name_drift, 1), "time": round(time_drift, 1),
+                     "date": round(date_drift, 1)}
+
+    contacts: dict[str, Contact] = {}
+    for index, (y, phone, conf) in enumerate(phones):
+        name, name_conf = "", 45.0
+        if index in name_map:
+            name, name_conf = name_map[index][1], name_map[index][2]
+
+        # a merged cell prints once for a whole block, so fall back to the
+        # carry-down rule when this row had no value of its own
+        time_value = (time_map[index][1] if index in time_map
+                      else value_for_row(y - time_drift, times, row_height, len(phones)))
+        date_value = (date_map[index][1] if index in date_map
+                      else value_for_row(y - date_drift, dates, row_height, len(phones)))
+
+        confidence = int(round((conf + name_conf) / 2)) if name else int(conf)
+        existing = contacts.get(phone)
+        if existing is None or confidence > existing.confidence:
+            contacts[phone] = Contact(name=name, phone=phone, confidence=confidence,
+                                      time=time_value, date=date_value)
+
+    info["seconds"] = round(time.monotonic() - started, 1)
+    log.info("manual scan: %d contacts in %.1fs %s",
+             len(contacts), info["seconds"], info["regions"])
+    return list(contacts.values()), info
+
+
+def parse_iso_date(text: str) -> str | None:
+    match = NUMERIC_DATE.match((text or "").strip())
+    if not match:
+        return None
+    day, month, year = (int(v) for v in match.groups())
+    if year < 100:
+        year += 2000
+    # A dropped digit produces things like year 226. Better no date than a
+    # wrong one, since a wrong date goes out in a WhatsApp message.
+    if not (1900 <= year <= 2100):
+        return None
+    if 1 <= day <= 31 and 1 <= month <= 12:
+        return f"{year:04d}-{month:02d}-{day:02d}"
+    return None
 
 
 def read_name_column(source: np.ndarray, band: tuple[int, int],
@@ -1117,7 +1458,8 @@ def pretty_phone(digits: str) -> str:
 
 
 @app.post("/scan")
-async def scan(file: UploadFile = File(...)):
+async def scan(file: UploadFile = File(...),
+               regions: str | None = Form(None)):
     """
     Same work as /upload/, but streamed as NDJSON so the page can show real
     progress instead of a timer-driven guess.
@@ -1140,11 +1482,13 @@ async def scan(file: UploadFile = File(...)):
     def work() -> None:
         try:
             source = load_image(data)
-            contacts, info = extract_contacts(
-                source,
-                report=lambda pct, stage: updates.put(
-                    {"type": "progress", "percent": pct, "stage": stage}),
-            )
+            marked = parse_regions(regions)
+            push = lambda pct, stage: updates.put(
+                {"type": "progress", "percent": pct, "stage": stage})
+            if marked and "phone" in marked:
+                contacts, info = extract_with_regions(source, marked, report=push)
+            else:
+                contacts, info = extract_contacts(source, report=push)
             updates.put({"type": "done", **build_payload(contacts, info)})
         except HTTPException as exc:
             updates.put({"type": "error", "message": str(exc.detail)})
@@ -1173,7 +1517,8 @@ async def scan(file: UploadFile = File(...)):
 
 @app.post("/upload/")
 @app.post("/upload")
-async def upload(file: UploadFile = File(...)) -> dict:
+async def upload(file: UploadFile = File(...),
+                 regions: str | None = Form(None)) -> dict:
     """
     Compatibility endpoint for the interview-scheduling site.
 
@@ -1193,7 +1538,11 @@ async def upload(file: UploadFile = File(...)) -> dict:
 
     try:
         source = load_image(data)
-        contacts, info = extract_contacts(source)
+        marked = parse_regions(regions)
+        if marked and "phone" in marked:
+            contacts, info = extract_with_regions(source, marked)
+        else:
+            contacts, info = extract_contacts(source)
     except HTTPException as exc:
         return JSONResponse(status_code=400,
                             content={"status": "error", "message": str(exc.detail)})
