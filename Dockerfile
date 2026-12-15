@@ -1,45 +1,28 @@
-FROM python:3.11-slim
+# OCR server for ניהול תחקירים — runs entirely on this machine, no outside OCR service.
+FROM python:3.12-slim
 
-# tesseract-ocr-heb is the Hebrew traineddata — without it lang="heb" fails.
-# libgl1 / libglib2.0-0 are what OpenCV links against at import time.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        tesseract-ocr \
-        tesseract-ocr-heb \
-        tesseract-ocr-eng \
-        curl \
-        libgl1 \
-        libglib2.0-0 \
-    && rm -rf /var/lib/apt/lists/*
-
-# Debian ships the "fast" Hebrew model, which trades accuracy for speed. The
-# "best" model is markedly more accurate on Hebrew, and we only run it over a
-# single narrow column, so the extra cost is small. If the download fails the
-# build still succeeds and the packaged model stays in place.
-RUN curl -fsSL --retry 3 -o /tmp/heb.traineddata \
-      https://raw.githubusercontent.com/tesseract-ocr/tessdata_best/main/heb.traineddata \
-    && mv /tmp/heb.traineddata /usr/share/tesseract-ocr/5/tessdata/heb.traineddata \
-    && echo "installed tessdata_best Hebrew model" \
-    || echo "download failed - keeping the packaged Hebrew model"
+# Tesseract (second opinions on uncertain cells) + the libraries OpenCV needs
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends tesseract-ocr libglib2.0-0 \
+ && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py .
+# Models, all free and Apache-2.0:
+#  - HeOCR's line reader (heocr_lines_modern.onnx) ships inside the heocr package itself.
+#  - HeOCR's Hebrew Tesseract model also ships there; copy it next to Tesseract's English one.
+#  - The other heavy models in the package are not used: remove them to keep the image small.
+COPY setup_models.py .
+RUN python setup_models.py
+RUN cp /usr/share/tesseract-ocr/*/tessdata/eng.traineddata /app/tessdata/
 
-ENV PYTHONUNBUFFERED=1
+COPY *.py ./
+ENV TESSDATA_DIR=/app/tessdata \
+    OMP_NUM_THREADS=1 \
+    MALLOC_ARENA_MAX=2 \
+    PYTHONUNBUFFERED=1
 
-# Tesseract is built with OpenMP. Given a fraction of a CPU it spawns threads
-# that contend for the same core and ends up SLOWER than single-threaded —
-# often by 2-3x. This one line is the difference between 20s and 60s a pass.
-ENV OMP_THREAD_LIMIT=1
-
-# How long the server may spend on OCR attempts before returning what it has.
-ENV TIME_BUDGET_SECONDS=45
-
-EXPOSE 8000
-
-# Render supplies $PORT at runtime, so bind to it rather than a fixed port.
-# One worker, two threads: OCR is CPU-bound and the free instance has 0.5 CPU.
-CMD ["sh", "-c", "uvicorn app:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1 --timeout-keep-alive 120"]
+# Render sets $PORT
+CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-10000} --workers 1"]
