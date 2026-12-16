@@ -8,11 +8,11 @@ import reading
 import fields
 
 
-def scan(data: bytes, progress=lambda percent, stage: None) -> dict:
+def _attempt(data: bytes, progress, keystone: bool) -> tuple:
     t0 = time.time()
     timings = {}
     progress(5, "פותח את התמונה")
-    table = geometry.analyze(data, progress)
+    table = geometry.analyze(data, progress, keystone=keystone)
     timings["geometry"] = round(time.time() - t0, 2)
 
     keys = sorted(table.cells)
@@ -70,6 +70,39 @@ def scan(data: bytes, progress=lambda percent, stage: None) -> dict:
     timings["second_opinion_cells"] = len(wanted)
     if wanted:
         result = fields.interpret(grid, len(table.rows), len(table.cols), conf)
+    pcol = result["columns"].get("phone")
+
+    return table, result, grid, conf, engines, keys, timings, t0
+
+
+def _quality(result: dict) -> float:
+    recs = result["records"]
+    with_phone = sum(1 for r in recs if r["phone"])
+    clean_rows = sum(1 for r in recs if not r["flags"])
+    return with_phone + clean_rows + (3 if result["columns"].get("name") else 0)
+
+
+def _looks_poor(result: dict) -> bool:
+    recs = result["records"]
+    if len(recs) < 3 or not result["columns"].get("name"):
+        return True
+    flagged = sum(1 for r in recs if r["flags"])
+    return flagged > 0.2 * len(recs)
+
+
+def scan(data: bytes, progress=lambda percent, stage: None) -> dict:
+    """
+    First the plain way. Only if the result looks poor (few people, many doubtful rows, no name
+    column) is the photo flattened again from the sheet's own gridlines (a photo taken at an
+    angle with the monitor's edges out of view) and the better of the two kept.
+    """
+    best = _attempt(data, progress, keystone=False)
+    if _looks_poor(best[1]):
+        progress(60, "הצילום בזווית: מיישר לפי קווי הטבלה ומנסה שוב")
+        second = _attempt(data, lambda pc, st: progress(60 + int(pc * 0.35), st), keystone=True)
+        if _quality(second[1]) > _quality(best[1]):
+            best = second
+    table, result, grid, conf, engines, keys, timings, t0 = best
     pcol = result["columns"].get("phone")
 
     timings["total"] = round(time.time() - t0, 2)

@@ -28,7 +28,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 import pipeline
 import reading
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 MAX_BYTES = 20 * 1024 * 1024
 
 app = FastAPI(title="ניהול תחקירים — OCR", version=VERSION)

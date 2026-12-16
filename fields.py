@@ -51,17 +51,20 @@ def parse_phone(text: str):
     """
     t = clean(text)
     fixed = " ".join(_digitish(tok) for tok in t.split(" "))
+    # a misread leading zero: "550-6855297" is 050-6855297 with its 0 read as another digit
+    fixed = re.sub(r"(?<!\d)[1-9](5\d[\s\-.]?\d{3}[\s\-.]?\d{4})(?!\d)", r"0\1", fixed)
     repaired = fixed != t
     # join digit groups split by separators
-    for m in re.finditer(r"(?:\+?972|0)?[\s\-.()]*5(?:[\s\-.()]*\d){8}", fixed):
-        d = re.sub(r"\D", "", m.group())
+    # every starting point (a lookahead): a rejected false start must not hide the real number
+    for m in re.finditer(r"(?=((?:\+?972|0)?[\s\-.()]*5(?:[\s\-.()]*\d){8}))", fixed):
+        d = re.sub(r"\D", "", m.group(1))
         if d.startswith("972"):
             d = "0" + d[3:]
         elif not d.startswith("0"):
             d = "0" + d
         if len(d) == 10 and d.startswith("05"):
             # reject the middle of a longer number
-            s, e = m.span()
+            s, e = m.start(1), m.end(1)
             before = fixed[s - 1] if s > 0 else " "
             after = fixed[e] if e < len(fixed) else " "
             if before.isdigit() or after.isdigit():
@@ -110,9 +113,15 @@ def clean_name(text: str) -> str:
     return " ".join(words)
 
 
+def _drop_numbers(text: str) -> str:
+    """Whole number groups (an ID, a personal number, a row number) beside a name are another
+    column that ran into this one, not part of the name."""
+    return " ".join(tok for tok in clean(text).split(" ") if not re.fullmatch(r"[\d\-/.:]+", tok))
+
+
 def name_score(text: str) -> float:
     """How much a cell looks like a person's name: 0..1."""
-    t = clean(text)
+    t = _drop_numbers(text)
     if not t:
         return 0.0
     letters = len(HEB.findall(t))

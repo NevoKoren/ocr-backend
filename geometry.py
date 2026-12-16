@@ -290,6 +290,10 @@ def line_masks(norm: np.ndarray, text_h: int):
     thin_h = cv2.morphologyEx(inv, cv2.MORPH_TOPHAT, cv2.getStructuringElement(cv2.MORPH_RECT, (1, thin)))
     # average along the line's own direction (a faint line is weak per pixel but long), then
     # keep what stays dark over a long run: letters are short, gridlines are not
+    # cells with a fill colour hide Excel's gray gridlines; such sheets often separate cells with
+    # *white* borders instead. Thin bright lines count as gridlines too.
+    thin_v = cv2.max(thin_v, cv2.morphologyEx(norm, cv2.MORPH_TOPHAT, cv2.getStructuringElement(cv2.MORPH_RECT, (thin, 1))))
+    thin_h = cv2.max(thin_h, cv2.morphologyEx(norm, cv2.MORPH_TOPHAT, cv2.getStructuringElement(cv2.MORPH_RECT, (1, thin))))
     thin_v = cv2.blur(thin_v, (1, 9))
     thin_h = cv2.blur(thin_h, (9, 1))
     vert = cv2.morphologyEx(thin_v, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, lv)))
@@ -307,7 +311,8 @@ def ink_threshold(norm: np.ndarray, share: float = 0.3) -> int:
     return int(paper - share * (paper - dark))
 
 
-def text_mask(norm: np.ndarray, vert: np.ndarray, horz: np.ndarray, texture: float = 0.0) -> np.ndarray:
+def text_mask(norm: np.ndarray, vert: np.ndarray, horz: np.ndarray, texture: float = 0.0,
+              lenient: bool = False) -> np.ndarray:
     """Binary ink with the gridlines taken out. Strong moire: blur a little and demand more contrast."""
     lines = cv2.max(vert, horz)
     clean = cv2.add(norm, lines)          # lighten gridline pixels back toward white
@@ -315,9 +320,34 @@ def text_mask(norm: np.ndarray, vert: np.ndarray, horz: np.ndarray, texture: flo
     if texture > 6:
         clean = cv2.GaussianBlur(clean, (0, 0), 1.1)
         share = min(0.45, 0.3 + 0.025 * (texture - 6))
-    t = (clean < ink_threshold(norm, share)).astype(np.uint8) * 255
+    thr = ink_threshold_map(clean, share) if lenient else ink_threshold(clean, share)
+    t = (clean < thr).astype(np.uint8) * 255
     t = cv2.morphologyEx(t, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
     return t
+
+
+def ink_threshold_map(img: np.ndarray, share: float = 0.3) -> np.ndarray:
+    """
+    Glare can wash one part of the photo out: text there is gray, not black. So the threshold is
+    worked out region by region (between that region's white and its darkest text). A region with
+    no real text in it (only moire or noise, so little contrast) keeps the whole-photo threshold.
+    """
+    h, w = img.shape
+    glob = ink_threshold(img, share)
+    g_range = float(np.percentile(img, 60) - np.percentile(img, 1.0))
+    n_y, n_x = 6, 8
+    tmap = np.full((n_y, n_x), float(glob), np.float32)
+    for i in range(n_y):
+        for j in range(n_x):
+            tile = img[i * h // n_y:(i + 1) * h // n_y, j * w // n_x:(j + 1) * w // n_x]
+            if tile.size < 400:
+                continue
+            paper = float(np.percentile(tile, 60))
+            dark = float(np.percentile(tile, 1.0))
+            if paper - dark >= 0.45 * g_range:
+                tmap[i, j] = max(glob, paper - share * (paper - dark))   # only ever more lenient
+    tmap = cv2.GaussianBlur(tmap, (3, 3), 0)
+    return cv2.resize(tmap, (w, h), interpolation=cv2.INTER_LINEAR)
 
 
 def drop_specks(tmask: np.ndarray, text_h: int) -> np.ndarray:
@@ -441,6 +471,15 @@ def _ink_pitch(ink: np.ndarray, text_h: int) -> float:
     if ac.max() <= 0:
         return 0.0
     i = int(np.argmax(ac))
+    # a period's multiples correlate too (rows that look alike every other row): prefer the
+    # shortest period that is nearly as strong
+    for div in (3, 2):
+        sub = int(round((lo + i) / div))
+        if sub >= lo:
+            j = max(range(max(0, sub - lo - 2), min(len(ac), sub - lo + 3)), key=lambda x: ac[x])
+            if ac[j] >= 0.5 * ac[i]:
+                i = j
+                break
     lag = lo + i
     if 0 < i < len(ac) - 1:
         a_, b_, c_ = ac[i - 1], ac[i], ac[i + 1]
@@ -464,7 +503,9 @@ def find_rows(tmask: np.ndarray, horz: np.ndarray, text_h: int):
     grid_pitch, support = _gap_pitch(cands, text_h)
     ink = _ink_profile(tmask, 1, 1.0)
     text_pitch = _ink_pitch(ink, text_h)
-    if support >= 4 and (not text_pitch or abs(grid_pitch - text_pitch) <= 0.12 * text_pitch):
+    multiple = text_pitch and grid_pitch and any(abs(text_pitch - m * grid_pitch) <= 0.08 * text_pitch for m in (2, 3))
+    if support >= 4 and (not text_pitch or abs(grid_pitch - text_pitch) <= 0.12 * text_pitch
+                         or (multiple and support >= 8)):
         pitch = grid_pitch
     else:
         pitch, support = text_pitch, 0
@@ -697,6 +738,104 @@ def text_cols(tmask: np.ndarray, rows: list, text_h: int) -> list:
 
 # ---------------------------------------------------------------- 4. cells
 
+def _fit_family(segs, vertical: bool, centre: float):
+    """
+    Lines of one family (columns or rows) seen in perspective all aim at one vanishing point, so
+    their slope changes linearly with their position. Fit slope = a + b * position, robustly.
+    Each segment gives (position where it crosses the centre line, slope, length).
+    """
+    pts = []
+    for x0, y0, x1, y1 in segs:
+        if vertical:
+            if y1 == y0:
+                continue
+            s = (x1 - x0) / (y1 - y0)
+            pos = x0 + s * (centre - y0)
+        else:
+            if x1 == x0:
+                continue
+            s = (y1 - y0) / (x1 - x0)
+            pos = y0 + s * (centre - x0)
+        pts.append((pos, s, float(np.hypot(x1 - x0, y1 - y0))))
+    if len(pts) < 4:
+        return None
+    p = np.array(pts)
+    keep = np.ones(len(p), bool)
+    for _ in range(3):
+        if keep.sum() < 4 or np.ptp(p[keep, 0]) < 1:
+            return None
+        b, a = np.polyfit(p[keep, 0], p[keep, 1], 1, w=np.sqrt(p[keep, 2]))
+        res = np.abs(p[:, 1] - (a + b * p[:, 0]))
+        mad = float(np.median(res[keep])) + 1e-4
+        keep = res <= max(3 * mad, 0.004)
+    if keep.sum() < 4:
+        return None
+    return float(a), float(b), float(p[keep, 0].min()), float(p[keep, 0].max())
+
+
+def unkeystone(norm: np.ndarray, text_h: int) -> tuple:
+    """
+    Perspective from the sheet's own gridlines, for photos where the monitor's edges are not in
+    view (the screen fills the frame) or were not trusted. The two outermost column lines and the
+    two outermost row lines, as fitted, are mapped to a true rectangle.
+    Returns (image, applied?).
+    """
+    h, w = norm.shape
+    vert, horz = line_masks(norm, text_h)
+    out = []
+    for m, vertical in ((vert, True), (horz, False)):
+        thr = max(6.0, float(np.percentile(m, 99.5)) * 0.35)
+        b = (m > thr).astype(np.uint8) * 255
+        segs = cv2.HoughLinesP(b, 1, np.pi / 720, threshold=60, minLineLength=max(5 * text_h, (h if vertical else w) // 8), maxLineGap=6)
+        segs = [] if segs is None else [tuple(map(float, s)) for s in segs.reshape(-1, 4)]
+        segs = [s for s in segs if (abs(s[2] - s[0]) < 0.35 * abs(s[3] - s[1])) == vertical]
+        out.append(_fit_family(segs, vertical, h / 2 if vertical else w / 2))
+    fv, fh = out
+    if fv is None and fh is None:
+        return norm, False
+    # columns: x(y) = pos + (a + b*pos) * (y - h/2);  rows: y(x) = pos + (c + d*pos) * (x - w/2)
+    a, b, xl, xr = fv if fv else (0.0, 0.0, w * 0.1, w * 0.9)
+    c, d, yt, yb = fh if fh else (0.0, 0.0, h * 0.1, h * 0.9)
+    # nothing to fix when the lines are already parallel
+    spread_v = abs(b) * (xr - xl) * h
+    spread_h = abs(d) * (yb - yt) * w
+    if max(spread_v, spread_h) < 0.6 * text_h:
+        return norm, False
+
+    def col(pos):
+        s = a + b * pos
+        return lambda y: pos + s * (y - h / 2)
+
+    def row(pos):
+        s = c + d * pos
+        return lambda x: pos + s * (x - w / 2)
+
+    def meet(cx, ry):
+        # x = cx(y), y = ry(x): two iterations converge for small slopes
+        y = ry(w / 2)
+        for _ in range(6):
+            x = cx(y)
+            y = ry(x)
+        return [x, y]
+
+    L, R, T, B = col(xl), col(xr), row(yt), row(yb)
+    src = np.float32([meet(L, T), meet(R, T), meet(R, B), meet(L, B)])
+    width = max(xr - xl, 1.0)
+    height = max(yb - yt, 1.0)
+    dst = np.float32([[xl, yt], [xl + width, yt], [xl + width, yt + height], [xl, yt + height]])
+    M = cv2.getPerspectiveTransform(src, dst)
+    # keep the whole photo in view
+    corners = cv2.perspectiveTransform(np.float32([[[0, 0]], [[w, 0]], [[w, h]], [[0, h]]]), M).reshape(-1, 2)
+    x0, y0 = corners.min(0)
+    x1, y1 = corners.max(0)
+    if (x1 - x0) * (y1 - y0) > 2.2 * w * h:
+        return norm, False                       # a wild fit: leave the photo alone
+    T_ = np.array([[1, 0, -x0], [0, 1, -y0], [0, 0, 1]], np.float64)
+    M = T_ @ M
+    flat = cv2.warpPerspective(norm, M, (int(x1 - x0), int(y1 - y0)), flags=cv2.INTER_CUBIC, borderValue=255)
+    return flat, True
+
+
 def _resize_to_text(norm: np.ndarray, text_h: int):
     k = min(1.0, WORK_TEXT_HEIGHT / max(6, text_h))
     k = max(0.35, k)
@@ -706,7 +845,7 @@ def _resize_to_text(norm: np.ndarray, text_h: int):
     return cv2.resize(norm, None, fx=k, fy=k, interpolation=interp), k
 
 
-def analyze(data: bytes, progress=lambda *_: None) -> Table:
+def analyze(data: bytes, progress=lambda *_: None, keystone: bool = False) -> Table:
     gray = load_gray(data)
     progress(12, "מיישר את צילום המסך")
     flat, found = rectify(gray)
@@ -715,6 +854,8 @@ def analyze(data: bytes, progress=lambda *_: None) -> Table:
     del flat
     norm = deskew(norm)
     th = estimate_text_height(norm)
+    if keystone:
+        norm, keystone = unkeystone(norm, th)
     norm, k = _resize_to_text(norm, th)
     th = max(8, int(round(th * k)))
     texture = texture_level(norm)
@@ -722,13 +863,16 @@ def analyze(data: bytes, progress=lambda *_: None) -> Table:
 
     vert, horz = line_masks(norm, th)
     tmask = drop_specks(text_mask(norm, vert, horz, texture), th)
+    # for finding text inside cells, a region-by-region threshold: glare can wash text to gray.
+    # (Rows and columns are found on the strict mask: leniency there would close the gutters.)
+    cell_mask = drop_specks(text_mask(norm, vert, horz, texture, lenient=True), th)
     hlines, pitch, support = find_rows(tmask, horz, th)
     xs, vlines = find_cols(tmask, vert, hlines, th)
     xs = split_by_alignment(xs, tmask, hlines, th)
     del vert, horz
 
     h, w = norm.shape
-    notes = [f"screen_found={found}", f"texture={texture:.1f}", f"text_h={th}", f"scale={k:.2f}",
+    notes = [f"screen_found={found}", f"keystone={keystone}", f"texture={texture:.1f}", f"text_h={th}", f"scale={k:.2f}",
              f"pitch={pitch:.1f}", f"pitch_from_gridlines={support >= 4}", f"vlines={len(vlines)}"]
     method = "gridlines+gutters" if support >= 4 else "gutters"
     rows = [(a, b) for a, b in zip(hlines[:-1], hlines[1:]) if b - a > 0.6 * pitch]
@@ -745,7 +889,7 @@ def analyze(data: bytes, progress=lambda *_: None) -> Table:
     for ri, (y0, y1) in enumerate(rows):
         for ci, (x0, x1) in enumerate(cols):
             pad = max(2, (y1 - y0) // 8)
-            sub = tmask[y0 + pad:y1 - pad, x0 + 2:x1 - 2]
+            sub = cell_mask[y0 + pad:y1 - pad, x0 + 2:x1 - 2]
             if sub.size == 0:
                 continue
             ink = float((sub > 0).mean())
@@ -762,7 +906,7 @@ def analyze(data: bytes, progress=lambda *_: None) -> Table:
             if ink > 0.7:                       # a solid block (a coloured cell, a logo): not text
                 continue
             table.cells[(ri, ci)] = Cell(ri, ci, (int(bx0), int(by0), int(bx1), int(by1)), ink)
-    _merge_overflow(table, tmask)
+    _merge_overflow(table, cell_mask)
     return table
 
 
