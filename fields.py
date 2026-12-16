@@ -165,6 +165,14 @@ def interpret(grid: dict, n_rows: int, n_cols: int, conf: dict) -> dict:
     if not col_phone_count:
         return {"columns": {}, "header_row": None, "records": [], "reason": "no phone numbers found"}
     phone_col, _ = col_phone_count.most_common(1)[0]
+    # a slightly tilted photo can push a row's phone one column over: take it from a neighbour
+    for r in sorted({r for (r, _) in phone_at}):
+        if (r, phone_col) not in phone_at:
+            for c in (phone_col - 1, phone_col + 1):
+                if (r, c) in phone_at:
+                    phone_at[(r, phone_col)] = phone_at[(r, c)]
+                    conf[(r, phone_col)] = min(conf.get((r, c), 0), 80)
+                    break
     phone_rows = sorted(r for (r, c) in phone_at if c == phone_col)
     first, last = phone_rows[0], phone_rows[-1]
 
@@ -304,6 +312,17 @@ def interpret(grid: dict, n_rows: int, n_cols: int, conf: dict) -> dict:
             time = parse_time(joined(r, pair_time, ":"))
         else:
             time = parse_time(text(r, time_col)) if time_col is not None else None
+        # two cells merged in this row (no gap between them): look one column over
+        if date is None and date_col is not None:
+            for c in (date_col - 1, date_col + 1):
+                date = parse_date(text(r, c))
+                if date:
+                    break
+        if time is None and time_col is not None:
+            for c in (time_col - 1, time_col + 1):
+                time = parse_time(text(r, c))
+                if time:
+                    break
         flags = []
         pc = conf.get((r, phone_col), 0)
         if not phone:
@@ -324,11 +343,29 @@ def interpret(grid: dict, n_rows: int, n_cols: int, conf: dict) -> dict:
         confidence = min(confs)
         if flags:
             confidence = min(confidence, 60)
+        raw_date = ""
+        if pair_date is not None:
+            raw_date = joined(r, pair_date, "")
+        elif date_col is not None:
+            raw_date = text(r, date_col)
         records.append({
+            "_raw_date": clean(raw_date).translate(LOOKALIKE),
             "row": r, "name": name, "phone": phone or "", "date": date or "", "time": time or "",
             "confidence": int(round(confidence)), "flags": flags,
         })
+    # no date (or time) found for anyone: the sheet does not carry one per person (it may sit in a
+    # title row). Nothing to flag: the site's general date and time fill in.
+    for field in ("date", "time"):
+        if records and not any(r[field] for r in records):
+            for r in records:
+                if field in r["flags"]:
+                    r["flags"].remove(field)
+    _consensus_dates(records)
     _sanity(records)
+    for r in records:
+        r.pop("_raw_date", None)
+        if not r["flags"] and r["confidence"] <= 60:
+            r["confidence"] = max(r["confidence"], 80)
     return {
         "columns": {"phone": phone_col, "name": name_cols, "date": date_col, "time": time_col,
                     "date_pair": pair_date, "time_pair": pair_time},
@@ -350,6 +387,15 @@ def _sanity(records: list) -> None:
     years = Counter(r["date"][-4:] for r in records if r["date"])
     common_year = years.most_common(1)[0][0] if years else None
     today = dt.date.today()
+
+    def parsed(s):
+        try:
+            d, m, y = (int(x) for x in s.split("/"))
+            return dt.date(y, m, d)
+        except ValueError:
+            return None
+    dated = [parsed(r["date"]) for r in records if r["date"]]
+    past_share = sum(1 for d in dated if d and d < today - dt.timedelta(days=2)) / max(1, len(dated))
     for r in records:
         bad_date = False
         if r["date"]:
@@ -360,8 +406,8 @@ def _sanity(records: list) -> None:
                 when = None
             if when is None or (common_year and r["date"][-4:] != common_year and years[common_year] >= 3):
                 bad_date = True
-            elif when < today - dt.timedelta(days=2):
-                bad_date = True
+            elif when < today - dt.timedelta(days=2) and past_share < 0.5:
+                bad_date = True          # one past date in an upcoming list: likely a misread
         if bad_date and "date" not in r["flags"]:
             r["flags"].append("date")
         if r["time"]:
@@ -370,3 +416,41 @@ def _sanity(records: list) -> None:
                 r["flags"].append("time")
         if r["flags"]:
             r["confidence"] = min(r["confidence"], 60)
+
+
+def _distance(a: str, b: str) -> int:
+    """Edit distance (insert, delete, substitute)."""
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+def _consensus_dates(records: list) -> None:
+    """
+    Many lists give most people the same date. A date one or two characters away from that shared
+    date is most likely a misread of it: flag it. When the cell could not be read as a date at all
+    but is that close, suggest the shared date - still flagged, so a person confirms it.
+    A clearly different date is left alone.
+    """
+    dates = Counter(r["date"] for r in records if r["date"])
+    if not dates:
+        return
+    common, count = dates.most_common(1)[0]
+    if count < max(3, 0.6 * len(records)):
+        return
+    for r in records:
+        if r["date"] == common:
+            continue
+        if r["date"]:
+            if _distance(r["date"], common) <= 2 and "date" not in r["flags"]:
+                r["flags"].append("date")
+        else:
+            raw = re.sub(r"[^0-9/.\-]", "", r.get("_raw_date", ""))
+            if raw and _distance(raw, common) <= 3:
+                r["date"] = common
+                if "date" not in r["flags"]:
+                    r["flags"].append("date")

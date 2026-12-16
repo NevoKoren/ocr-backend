@@ -112,7 +112,71 @@ def find_screen(gray: np.ndarray):
                     break
     if best is None:
         return None
-    return best / k
+    q = best / k
+    if not _real_edges(gray, q):
+        return None
+    return q
+
+
+def _real_edges(gray: np.ndarray, q: np.ndarray) -> bool:
+    """
+    Is this outline really the edge of the screen? Just outside a true edge is the bezel or the
+    desk: smooth, and usually darker than the screen. A side drawn through the spreadsheet itself
+    has busy, bright cells right outside it. Every side must pass (a side beyond the photo's edge
+    passes), and at least two must be real edges; otherwise we do not flatten - rotation is still
+    straightened later.
+    """
+    h, w = gray.shape
+    size = max(h, w)
+    centre = q.mean(0)
+    k = 0.5 if size > 1600 else 1.0                      # measure on a half-size copy: faster
+    small = cv2.resize(gray, None, fx=k, fy=k, interpolation=cv2.INTER_AREA) if k != 1 else gray
+    grad = cv2.magnitude(cv2.Sobel(small, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(small, cv2.CV_32F, 0, 1, ksize=3))
+    grad = cv2.blur(grad, (5, 5))
+    sh, sw = small.shape
+
+    def at(img, p):
+        x, y = p * k
+        if 0 <= x < sw and 0 <= y < sh:
+            return float(img[int(y), int(x)])
+        return None
+
+    real = 0
+    for i in range(4):
+        p0, p1 = q[i], q[(i + 1) % 4]
+        d = p1 - p0
+        length = float(np.linalg.norm(d))
+        if length < 30:
+            return False
+        nrm = np.array([-d[1], d[0]]) / length
+        mid = (p0 + p1) / 2
+        if np.dot(mid + nrm - centre, mid + nrm - centre) < np.dot(mid - nrm - centre, mid - nrm - centre):
+            nrm = -nrm                                   # point outward
+        g_out, g_in, b_out, b_in, total = [], [], [], [], 0
+        for t in np.linspace(0.1, 0.9, 40):
+            c = p0 + d * t
+            for f in (0.006, 0.012, 0.018):              # just outside: bezel or desk
+                total += 1
+                v = at(grad, c + nrm * f * size)
+                if v is not None:
+                    g_out.append(v)
+                    b_out.append(at(small, c + nrm * f * size))
+            for f in (0.03, 0.05, 0.07, 0.09):           # inside: the screen's content
+                v = at(grad, c - nrm * f * size)
+                if v is not None:
+                    g_in.append(v)
+                    b_in.append(at(small, c - nrm * f * size))
+        if len(g_out) < 0.3 * total:
+            continue                                     # the photo ends here: fine
+        if not g_in:
+            return False
+        busy = float(np.median(g_out)) / (float(np.mean(g_in)) + 1e-6)
+        dark = float(np.median(b_out)) / (float(np.percentile(b_in, 90)) + 1e-6)
+        if busy < 0.55 or (busy < 0.8 and dark < 0.62):
+            real += 1
+        else:
+            return False                                 # sheet content just outside: not the edge
+    return real >= 2
 
 
 def trim_dark_border(img: np.ndarray) -> np.ndarray:
@@ -503,6 +567,19 @@ def find_cols(tmask: np.ndarray, vert: np.ndarray, rows: list, text_h: int):
     wide = max(join, int(0.9 * text_h))
     cuts = [(s, e) for s, e in runs if e - s >= wide or s == 0 or e == w
             or any(s <= v < e for v in vlines)]
+    # or a gridline that shows in nearly every text row: moire bands and ribbon edges do not
+    if len(text_rows_idx) >= 4:
+        for v in vlines:
+            if v in confirmed:
+                continue
+            seen = 0
+            for i in text_rows_idx:
+                a, b = band_rows[i]
+                seg = vert[a:b, max(0, v - 1):v + 2].astype(np.float32).mean(0).max()
+                if seg > 2.0 * vbase + 1.0:
+                    seen += 1
+            if seen >= 0.8 * len(text_rows_idx):
+                confirmed.append(v)
     out = []
     for s, e in cuts:
         inside = [v for v in vlines if s <= v < e]
@@ -655,6 +732,12 @@ def analyze(data: bytes, progress=lambda *_: None) -> Table:
              f"pitch={pitch:.1f}", f"pitch_from_gridlines={support >= 4}", f"vlines={len(vlines)}"]
     method = "gridlines+gutters" if support >= 4 else "gutters"
     rows = [(a, b) for a, b in zip(hlines[:-1], hlines[1:]) if b - a > 0.6 * pitch]
+    # a row cut by the photo's edge is still worth reading if most of its text shows
+    if hlines and pitch:
+        if hlines[0] >= 0.45 * pitch and hlines[0] < 1.2 * pitch:
+            rows.insert(0, (0, hlines[0]))
+        if h - hlines[-1] >= 0.45 * pitch and h - hlines[-1] < 1.2 * pitch:
+            rows.append((hlines[-1], h))
     cols = [(a, b) for a, b in zip(xs[:-1], xs[1:])]
     cols = sorted(cols, key=lambda c: -c[0])     # right to left
 
